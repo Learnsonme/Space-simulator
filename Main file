@@ -1,0 +1,863 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Celestra Ultimate Habitat Simulator — Full (with hallway snap)</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  :root { --sidebar-w:300px; --bg:#000; --ui:#0ff; --panel:#111822; --muted:#333; }
+  html,body { height:100%; margin:0; background:var(--bg); color:#fff; font-family:'Orbitron',sans-serif; overflow:hidden; }
+  #sidebar {
+    position:fixed; left:0; top:0; bottom:0; width:var(--sidebar-w);
+    background:var(--panel); padding:16px; box-sizing:border-box; overflow:auto;
+    border-right:3px solid var(--ui); z-index:30;
+  }
+  #canvas {
+    position:absolute; left:var(--sidebar-w); top:0; right:0; bottom:0;
+    background:var(--bg); display:block; cursor:default; z-index:10;
+  }
+  button, select, input, label {
+    width:100%; display:block; margin:6px 0; box-sizing:border-box;
+  }
+  button, select, input[type="number"], input[type="range"] {
+    padding:8px; background:#111; color:var(--ui); border:1px solid rgba(0,255,255,0.12); border-radius:6px;
+  }
+  h2,h3 { color:var(--ui); margin:8px 0 6px; }
+  label { color:#bbb; font-size:13px; margin-top:6px; }
+  .small { font-size:13px; color:#ccc; }
+</style>
+</head>
+<body>
+  <div id="sidebar">
+    <h2> Celestra Simulator</h2>
+
+    <h3>Mode</h3>
+    <select id="mode">
+      <option value="select">Select / Move / Resize / Rotate</option>
+      <option value="add_room">Add Room</option>
+      <option value="add_hallway">Add Hallway</option>
+    </select>
+
+    <h3>Room Type</h3>
+    <select id="roomType"></select>
+
+    <h3>Background View</h3>
+    <select id="backgroundView"></select>
+
+    <h3>Weather</h3>
+    <select id="weather"></select>
+
+    <h3>Crew / Mission</h3>
+    <label class="small">Crew Size</label><input type="number" id="crewSize" value="4" min="1" max="12">
+    <label class="small">Mission Duration (days)</label><input type="number" id="missionDuration" value="180" min="30" max="2000">
+
+    <button onclick="runCheck()">🔧 Run Structural Check</button>
+    <button onclick="toggleLights()">💡 Toggle Lights</button>
+    <button onclick="undo()">↩ Undo</button>
+    <button onclick="redo()">↪ Redo</button>
+    <button onclick="saveLayout()">💾 Save</button>
+    <button onclick="loadLayout()">📂 Load</button>
+    <button onclick="deleteSelected()">🗑 Delete</button>
+
+    <h3>Life Support</h3>
+    <label class="small">O₂ (%)</label><input type="range" id="o2" min="0" max="100" value="100">
+    <label class="small">Temperature (°C)</label><input type="range" id="temp" min="0" max="50" value="22">
+    <label class="small">Waste (%)</label><input type="range" id="waste" min="0" max="100" value="10">
+
+    <h3>Status</h3>
+    <div id="statusBox" style="background:#0a0a0a;border:1px solid #222;padding:8px;font-size:13px;height:140px;overflow:auto;"></div>
+
+    <div style="height:20px"></div>
+    <div class="small">Rotate selected: [ / ] keys OR drag the small rotation handle above a selected room.</div>
+    <h3>Resources</h3>
+    <div id="resourceBox" style="background:#111;border:1px solid #333;padding:6px;font-size:13px;height:100px;overflow:auto;"></div>
+
+    
+  </div> 
+
+  <canvas id="canvas"></canvas>
+
+<script>
+/* ===========================
+   CONFIG & DATA
+   =========================== */
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d', { alpha: false });
+const SIDEBAR_W = 300;
+const GRID_SIZE = 35;           // grid size in CSS pixels
+const MIN_CELLS = 2;           // minimum dimension in grid cells
+const ROT_HANDLE_DIST = 22;    // px above center for rotation handle
+const SNAP_RADIUS = 20;        // px for hallway snapping
+
+let resources = {
+  'Electricity' : 0, 
+  'Water' : 0,
+  'O2' : 0,
+  'Waste' : 0,
+  'Food' : 0
+}
+
+const ROOM_TYPES = {
+  'Living':         { color:'#44ff44', shape:'rect', basePower: 2, oxygen: 1, water: 1, food: 0, waste: 1 },
+  'Lab':            { color:'#ffaa44', shape:'rect', basePower: 10, oxygen: 2, water: 1, food: 0, waste: 2 },
+  'Greenhouse':     { color:'#66ff88', shape:'rect', basePower: 5, oxygen: 5, water: 2, food: 4, waste: 1 },
+  'Gravity Zone':   { color:'#44aaff', shape:'oval', basePower: 2, oxygen: 1, water: 0, food: 0, waste: 1 },
+  'Observation Dome': { color:'#8888ff', shape:'oval', basePower: 2, oxygen: 1, water: 0, food: 0, waste: 0 },
+  'Solar Array':    { color:'#000080', shape:'rect', basePower: -20, oxygen:0, water:0, food:0, waste:0 }
+};
+
+function applyCrewConsumption(res) {
+    const crew = parseInt(document.getElementById('crewSize').value) || 0;
+    res.electricity += crew * 2; // life support systems
+    res.oxygen     -= crew * 1;
+    res.water      -= crew * 1;
+    res.food       -= crew * 1;
+    res.waste      += crew * 1;
+}
+
+function calculateResources() {
+    const res = { electricity:0, oxygen:0, water:0, food:0, waste:0 };
+
+    rooms.forEach(r => {
+        const t = ROOM_TYPES[r.type];
+        if(!t) return;
+
+        // scale factor = room area relative to "base area" (assume base = GRID_SIZE*3 x GRID_SIZE*3)
+        const baseArea = GRID_SIZE*3 * GRID_SIZE*3;
+        const areaFactor = (r.w * r.h) / baseArea;
+
+        res.electricity += t.basePower * areaFactor;
+        res.oxygen     += t.oxygen * areaFactor;
+        res.water      += t.water * areaFactor;
+        res.food       += t.food * areaFactor;
+        res.waste      += t.waste * areaFactor;
+    });
+
+    applyCrewConsumption(res); // keep crew consumption as-is
+    return res;
+}
+
+function simulateTick() {
+    const res = calculateResources();
+
+    rooms.forEach(r => {
+        if(res.oxygen < 20 || res.electricity < 0) {
+            r.status = 'damaged';
+        } else {
+            r.status = 'ok';
+        }
+    });
+
+    updateResourceUI();
+    draw();
+}
+
+
+function updateResourceUI(){
+    const res = calculateResources();
+
+    const html = `
+        ⚡ Electricity: ${res.electricity}<br>
+        💨 Oxygen: ${res.oxygen}<br>
+        💧 Water: ${res.water}<br>
+        🍎 Food: ${res.food}<br>
+        🗑 Waste: ${res.waste}
+    `;
+    document.getElementById('resourceBox').innerHTML = html;
+}
+
+/* ===========================
+   Power, Resources & Visuals
+   =========================== */
+
+const BACKGROUNDS = { stars:'#000', earth:'#001122', mars:'#331100', deep:'#050505' };
+const WEATHERS = { calm:'Calm', radiation:'Solar Radiation', meteor:'Meteor Storm', vacuum:'Vacuum Breach', heat:'Thermal Flare' };
+
+let rooms = [], hulls = [], windows = [], hallways = [];
+let selected = null;
+let mode = 'select', weather='calm', bg='stars';
+let history = [], redoStack = [];
+let dragging = false, resizing = null, rotating = false, dragOffset = {x:0,y:0};
+let rotationDrag = null; // { startAngle, startMouse, room }
+let stars = [];
+// --- New Animation / Weather Vars ---
+let lastTime = 0;
+let animationFrameId = null;
+let animationTime = 0; // Tracks elapsed time for weather effects
+// ------------------------------------
+
+// Hallway preview global
+let hallwayStart = null;
+let hallwayPreview = null;
+
+// Particle system
+let particles = [];
+
+/* ===========================
+   UI wiring
+   =========================== */
+const roomTypeSel = document.getElementById('roomType');
+Object.keys(ROOM_TYPES).forEach(t => { const o = document.createElement('option'); o.value=t; o.textContent=t; roomTypeSel.appendChild(o); });
+
+const weatherSel = document.getElementById('weather');
+Object.keys(WEATHERS).forEach(w=>{ const o=document.createElement('option'); o.value=w; o.textContent=WEATHERS[w]; weatherSel.appendChild(o);});
+weatherSel.onchange = e => { weather = e.target.value; draw(); };
+
+const bgSel = document.getElementById('backgroundView');
+Object.keys(BACKGROUNDS).forEach(b=>{ const o=document.createElement('option'); o.value=b; o.textContent=b; bgSel.appendChild(o);});
+bgSel.onchange = e => { bg = e.target.value; regenerateStars(); draw(); };
+
+document.getElementById('mode').onchange = e => { mode = e.target.value; selected = null; hallwayStart = null; hallwayPreview = null; draw(); };
+
+/* ===========================
+   DPR + canvas sizing
+   =========================== */
+function resizeCanvas(){
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = window.innerWidth - SIDEBAR_W;
+  const cssH = window.innerHeight;
+  canvas.style.left = SIDEBAR_W + 'px';
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); // map drawing to CSS pixels
+  regenerateStars();
+  draw();
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+/* ===========================
+   UTIL: geometry helpers
+   =========================== */
+function mousePos(e){
+  const rect = canvas.getBoundingClientRect();
+  return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+}
+function snapToGrid(val){
+  return Math.round(val / GRID_SIZE) * GRID_SIZE;
+}
+function enforceMinSize(room){
+  room.w = Math.max(room.w, GRID_SIZE * MIN_CELLS);
+  room.h = Math.max(room.h, GRID_SIZE * MIN_CELLS);
+}
+function rectIntersects(a, b){
+  return !(a.x + a.w <= b.x || a.x >= b.x + b.w || a.y + a.h <= b.y || a.y >= b.y + b.h);
+}
+// rotate a local point (px,py) by angle
+function rotatePointLocal(px, py, angle){
+  const c = Math.cos(angle), s = Math.sin(angle);
+  return { x: px * c - py * s, y: px * s + py * c };
+}
+// rotate world point around center to local (undo rotation)
+function worldToLocal(wx, wy, cx, cy, angle){
+  const dx = wx - cx, dy = wy - cy;
+  const c = Math.cos(-angle), s = Math.sin(-angle);
+  return { x: dx * c - dy * s, y: dx * s + dy * c };
+}
+function localToWorld(lx, ly, cx, cy, angle){
+  const p = rotatePointLocal(lx, ly, angle);
+  return { x: cx + p.x, y: cy + p.y };
+}
+
+/* ===========================
+   Stars (background)
+   =========================== */
+function regenerateStars(){
+  stars = [];
+  const cssW = canvas.clientWidth, cssH = canvas.clientHeight;
+  if(bg === 'stars' || bg === 'deep'){
+    for(let i=0;i<220;i++) stars.push({ x:Math.random()*cssW, y:Math.random()*cssH, s: Math.random()*1.5+0.5 });
+  }
+}
+
+/* ===========================
+   Particle system
+   =========================== */
+function spawnParticles() {
+  if (bg === 'deep' && Math.random() < 0.05) {
+    particles.push({
+      x: Math.random() * canvas.clientWidth,
+      y: Math.random() * canvas.clientHeight,
+      vx: (Math.random() - 0.5) * 0.3,
+      vy: (Math.random() - 0.5) * 0.3,
+      life: 80 + Math.random() * 50,
+      color: 'rgba(0,255,255,0.6)',
+      size: 2 + Math.random() * 3
+    });
+  } else if (bg === 'stars' && Math.random() < 0.03) {
+    particles.push({
+      x: Math.random() * canvas.clientWidth,
+      y: -10,
+      vx: -2 - Math.random() * 3,
+      vy: 2 + Math.random(),
+      life: 100,
+      color: 'rgba(255,200,100,0.8)',
+      size: 2 + Math.random() * 2
+    });
+  }
+}
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx;
+    p.y += p.vy;
+    p.life--;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+function drawParticles() {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of particles) {
+    const alpha = Math.max(0, p.life / 100);
+    // replace final alpha in color string
+    const color = p.color.replace(/[\d.]+\)$/, `${alpha})`);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+/* ===========================
+   Mouse / input handlers
+   =========================== */
+canvas.addEventListener('mousedown', e => {
+  const {x,y} = mousePos(e);
+  selected = null; resizing = null; rotating = false; rotationDrag = null; dragging = false;
+
+  if(mode === 'add_room'){
+    const t = roomTypeSel.value;
+    const r = { x: snapToGrid(x), y: snapToGrid(y), w: GRID_SIZE*3, h: GRID_SIZE*3, type: t, status:'ok', lighting:true, angle:0 };
+    if(!rooms.some(rr=>rectIntersects(rr,r))){
+      rooms.push(r); selected = r; pushHistory();
+    } else {
+      // attempt to nudge slightly right until fits (small friendly attempt) or alert
+      let placed = false;
+      for(let dx=GRID_SIZE; dx<=GRID_SIZE*6; dx+=GRID_SIZE){
+        const candidate = {...r, x: r.x + dx};
+        if(!rooms.some(rr=>rectIntersects(rr,candidate))){ rooms.push(candidate); selected=candidate; pushHistory(); placed=true; break; }
+      }
+      if(!placed) alert('Cannot place room: overlaps another.');
+    }
+    draw(); return;
+  }
+
+  if(mode === 'add_hull'){
+    const h = { x: snapToGrid(x), y: snapToGrid(y), w: GRID_SIZE*8, h: GRID_SIZE*4 };
+    hulls.push(h); pushHistory(); draw(); return;
+  }
+
+  if(mode === 'add_window'){
+    windows.push({ x: snapToGrid(x), y: snapToGrid(y), r: 20 }); pushHistory(); draw(); return;
+  }
+
+  if(mode === 'add_hallway'){
+    // start hallway
+    hallwayStart = { x: snapToGrid(x), y: snapToGrid(y) };
+    hallwayPreview = null;
+    return;
+  }
+
+  // else selection / interaction:
+  // 1) check handles (resize / rotate handle)
+  for(let i = rooms.length-1; i>=0; --i){
+    const r = rooms[i];
+    // rotation handle (small circle above top center in world coords)
+    const center = { x: r.x + r.w/2, y: r.y + r.h/2 };
+    const rotLocal = { x: 0, y: -r.h/2 - ROT_HANDLE_DIST };
+    const rotWorld = localToWorld(rotLocal.x, rotLocal.y, center.x, center.y, r.angle || 0);
+    const rotDx = x - rotWorld.x, rotDy = y - rotWorld.y;
+    if(Math.hypot(rotDx, rotDy) < 10){
+      selected = r;
+      rotationDrag = { startAngle: r.angle || 0, startMouse: { x, y }, room: r };
+      rotating = true;
+      return;
+    }
+    // corner handles
+    const corner = getHandleAt(x, y, r);
+    if(corner){
+      selected = r;
+      resizing = corner; // 'tl','tr','bl','br'
+      // prepare dragging state stored in resizing.start
+      resizing = { name: corner, start: { ...r } };
+      return;
+    }
+    // hit test rotated rect
+    if(pointInRotatedRect(x, y, r)){
+      selected = r;
+      dragOffset = { x: x - r.x, y: y - r.y };
+      dragging = true;
+      draw();
+      return;
+    }
+  }
+  // no selection
+  selected = null; draw();
+  updateResourceUI();
+});
+
+canvas.addEventListener('mousemove', e => {
+  const {x,y} = mousePos(e);
+
+  if(rotating && rotationDrag && rotationDrag.room === selected){
+    // compute angle between center->mouse and center->startMouse
+    const r = selected;
+    const center = { x: r.x + r.w/2, y: r.y + r.h/2 };
+    const a1 = Math.atan2(rotationDrag.startMouse.y - center.y, rotationDrag.startMouse.x - center.x);
+    const a2 = Math.atan2(y - center.y, x - center.x);
+    const delta = a2 - a1;
+    selected.angle = rotationDrag.startAngle + delta;
+    draw();
+    return;
+  }
+
+  if(resizing && selected){
+    // resize in local (unrotated) coordinates using center pivot approach
+    const st = resizing.start;
+    const cx = st.x + st.w/2, cy = st.y + st.h/2;
+    const local = worldToLocal(x, y, cx, cy, st.angle || 0);
+
+    // pivot local coordinates depend on which corner was grabbed
+    let pivotLocal;
+    if(resizing.name === 'tl') pivotLocal = { x: st.w/2, y: st.h/2 };
+    if(resizing.name === 'tr') pivotLocal = { x: -st.w/2, y: st.h/2 };
+    if(resizing.name === 'bl') pivotLocal = { x: st.w/2, y: -st.h/2 };
+    if(resizing.name === 'br') pivotLocal = { x: -st.w/2, y: -st.h/2 };
+
+    // left/right/top/bottom in local coords
+    const leftLocal = Math.min(local.x, pivotLocal.x);
+    const rightLocal = Math.max(local.x, pivotLocal.x);
+    const topLocal = Math.min(local.y, pivotLocal.y);
+    const bottomLocal = Math.max(local.y, pivotLocal.y);
+
+    let newW = rightLocal - leftLocal;
+    let newH = bottomLocal - topLocal;
+    if(newW < GRID_SIZE * MIN_CELLS) newW = GRID_SIZE * MIN_CELLS;
+    if(newH < GRID_SIZE * MIN_CELLS) newH = GRID_SIZE * MIN_CELLS;
+
+    const newCenterLocal = { x: (leftLocal + rightLocal) / 2, y: (topLocal + bottomLocal) / 2 };
+    const newCenterWorld = localToWorld(newCenterLocal.x, newCenterLocal.y, cx, cy, st.angle || 0);
+
+    // craft temporary room to test collisions before committing
+    const temp = { x: newCenterWorld.x - newW / 2, y: newCenterWorld.y - newH / 2, w: newW, h: newH, angle: st.angle || 0 };
+    // do not overlap others
+    const overlap = rooms.some(r=> r !== selected && rectIntersects(temp, r));
+    if(!overlap){
+      selected.w = Math.round(newW);
+      selected.h = Math.round(newH);
+      selected.x = Math.round(newCenterWorld.x - selected.w/2);
+      selected.y = Math.round(newCenterWorld.y - selected.h/2);
+    }
+    draw();
+    updateResourceUI();
+    return;
+  }
+
+  if(dragging && selected){
+    // attempt move with grid snapping and collision prevention
+    const old = {x:selected.x, y:selected.y};
+    selected.x = snapToGrid(x - dragOffset.x);
+    selected.y = snapToGrid(y - dragOffset.y);
+    // collision check
+    const overlap = rooms.some(r => r !== selected && rectIntersects(selected, r));
+    if(overlap) { selected.x = old.x; selected.y = old.y; } // revert if collides
+    draw();
+    return;
+  }
+
+  // hallway live preview (if in hallway mode) -> with snapping to nearest room edge
+  if(mode === 'add_hallway' && hallwayStart){
+    // compute closest room-edge midpoint (axis-aligned midpoints)
+    const snapPt = getClosestRoomEdgePoint(x, y);
+    let endX = snapPt ? snapPt.x : snapToGrid(x);
+    let endY = snapPt ? snapPt.y : snapToGrid(y);
+    hallwayPreview = { x1: hallwayStart.x, y1: hallwayStart.y, x2: endX, y2: endY, snapped: !!snapPt };
+    draw(); // redraw everything + preview via draw()
+    return;
+  }
+
+  // update cursor for handles/rot handle
+  let setCursor = 'default';
+  for(let i = rooms.length-1; i>=0; --i){
+    const r = rooms[i];
+    // rot handle
+    const center = { x: r.x + r.w/2, y: r.y + r.h/2 };
+    const rotLocal = { x: 0, y: -r.h/2 - ROT_HANDLE_DIST };
+    const rotWorld = localToWorld(rotLocal.x, rotLocal.y, center.x, center.y, r.angle || 0);
+    if(Math.hypot(x-rotWorld.x, y-rotWorld.y) < 10){ setCursor = 'grab'; break; }
+
+    const h = getHandleAt(x,y,r);
+    if(h){ setCursor = 'nwse-resize'; break; }
+
+    if(pointInRotatedRect(x,y,r)){ setCursor = 'move'; break; }
+  }
+  canvas.style.cursor = setCursor;
+});
+
+canvas.addEventListener('mouseup', e => {
+  const {x,y} = mousePos(e);
+  if(mode === 'add_hallway' && hallwayStart){
+    // finalize using preview if present (including snapped endpoint)
+    if(hallwayPreview){
+      hallways.push({ x1: hallwayPreview.x1, y1: hallwayPreview.y1, x2: hallwayPreview.x2, y2: hallwayPreview.y2 });
+    } else {
+      hallways.push({ x1: hallwayStart.x, y1: hallwayStart.y, x2: snapToGrid(x), y2: snapToGrid(y) });
+    }
+    hallwayStart = null; hallwayPreview = null; pushHistory(); draw(); return;
+  }
+  if(rotationDrag || rotating){ pushHistory(); rotationDrag = null; rotating = false; }
+  if(resizing){ pushHistory(); resizing = null; }
+  if(dragging){ pushHistory(); dragging = false; }
+  updateResourceUI();
+});
+
+/* ===========================
+   Hit / handle math for rotated rects
+   =========================== */
+function pointInRotatedRect(px, py, r){
+  const cx = r.x + r.w/2, cy = r.y + r.h/2;
+  const local = worldToLocal(px, py, cx, cy, r.angle || 0);
+  return local.x >= -r.w/2 && local.x <= r.w/2 && local.y >= -r.h/2 && local.y <= r.h/2;
+}
+
+function getHandleAt(px, py, r){
+  // return 'tl','tr','bl','br' or null; handles are in world coordinates after rotation
+  const cx = r.x + r.w/2, cy = r.y + r.h/2;
+  const cornersLocal = {
+    tl: { x: -r.w/2, y: -r.h/2 },
+    tr: { x: r.w/2, y: -r.h/2 },
+    bl: { x: -r.w/2, y: r.h/2 },
+    br: { x: r.w/2, y: r.h/2 }
+  };
+  for(const k of ['tl','tr','bl','br']){
+    const lw = localToWorld(cornersLocal[k].x, cornersLocal[k].y, cx, cy, r.angle || 0);
+    if(Math.abs(px - lw.x) < 8 && Math.abs(py - lw.y) < 8) return k;
+  }
+  return null;
+}
+
+/* ===========================
+   Snap helper: find nearest room edge midpoint (axis-aligned)
+   =========================== */
+function getClosestRoomEdgePoint(mx, my) {
+  let best = null;
+  let bestD = Infinity;
+  rooms.forEach(r => {
+    // calculate axis-aligned midpoints (top, bottom, left, right) in world coords
+    const pts = [
+      { x: r.x + r.w/2, y: r.y },           // top midpoint
+      { x: r.x + r.w/2, y: r.y + r.h },     // bottom midpoint
+      { x: r.x,           y: r.y + r.h/2}, // left midpoint
+      { x: r.x + r.w,     y: r.y + r.h/2}  // right midpoint
+    ];
+    pts.forEach(p => {
+      const d = Math.hypot(p.x - mx, p.y - my);
+      if (d < bestD) { bestD = d; best = p; }
+    });
+  });
+  if (bestD <= SNAP_RADIUS) return best;
+  return null;
+}
+
+/* ===========================
+   Drawing
+   =========================== */
+function drawGrid(){
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+  ctx.lineWidth = 1;
+  for(let x=0; x<=w; x+=GRID_SIZE){
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,h); ctx.stroke();
+  }
+  for(let y=0; y<=h; y+=GRID_SIZE){
+    ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(w,y); ctx.stroke();
+  }
+  ctx.restore();
+}
+/* ===========================
+   Drawing Weather Effects
+   =========================== */
+function drawWeather() {
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    const t = animationTime / 1000; // time in seconds
+
+    ctx.save();
+    ctx.globalAlpha = 0.5;
+
+    switch (weather) {
+        case 'radiation':
+            // Faint, pulsing yellow/green glow
+            const radOpacity = 0.15 + Math.sin(t * 3) * 0.1;
+            ctx.fillStyle = `rgba(255, 255, 0, ${radOpacity})`;
+            ctx.fillRect(0, 0, w, h);
+            break;
+
+        case 'meteor':
+            // Dark red/orange flash and moving 'debris'
+            const meteorFlash = Math.max(0, 1 - (t % 5) * 5); // Quick flash every 5 seconds
+            ctx.fillStyle = `rgba(255, 100, 0, ${meteorFlash * 0.4})`;
+            ctx.fillRect(0, 0, w, h);
+
+            // Draw simple moving 'meteors'
+            ctx.fillStyle = '#ff4444';
+            for(let i=0; i<30; i++) {
+                const size = (i % 5) + 2;
+                const speed = 0.05 + (i % 10) * 0.005;
+                const x = (i * 100 + t * speed * 500) % (w + 100) - 50;
+                const y = (i * 50 + t * speed * 250) % (h + 100) - 50;
+                ctx.fillRect(x, y, size, size);
+            }
+            break;
+
+        case 'vacuum':
+            // Intense white/blue flicker
+            const vacAlpha = 0.2 + (Math.random() * 0.2);
+            ctx.fillStyle = `rgba(0, 100, 255, ${vacAlpha})`;
+            ctx.fillRect(0, 0, w, h);
+            break;
+
+        case 'heat':
+            // Slow, wave-like distortion/red haze
+            const heatAlpha = 0.2 + Math.cos(t * 0.8) * 0.1;
+            ctx.fillStyle = `rgba(255, 0, 0, ${heatAlpha})`;
+            ctx.fillRect(0, 0, w, h);
+            break;
+    }
+
+    ctx.restore();
+}
+
+function draw(){
+  // background
+  ctx.fillStyle = BACKGROUNDS[bg] || '#000';
+  ctx.fillRect(0,0,canvas.clientWidth, canvas.clientHeight);
+
+  // grid
+  drawGrid();
+
+  // stars
+  if((bg==='stars' || bg==='deep') && stars.length){
+    ctx.save();
+    ctx.fillStyle = 'white';
+    for(const s of stars) ctx.fillRect(s.x, s.y, s.s, s.s);
+    ctx.restore();
+  }
+
+  // hallways
+  hallways.forEach(h=>{ ctx.save(); ctx.beginPath(); ctx.moveTo(h.x1,h.y1); ctx.lineTo(h.x2,h.y2); 
+    ctx.strokeStyle='#0ff'; ctx.lineWidth=8; ctx.stroke(); ctx.restore(); });
+
+  // rooms
+  rooms.forEach(r=>{
+    ctx.save();
+    // transform to center & rotate
+    const cx = r.x + r.w/2, cy = r.y + r.h/2;
+    ctx.translate(cx, cy);
+    ctx.rotate(r.angle || 0);
+
+    // fill
+    const t = ROOM_TYPES[r.type] || {color:'#666', shape:'rect'};
+    ctx.fillStyle = r.lighting ? t.color : '#333';
+    if(r.status === 'damaged') ctx.fillStyle = '#ff4444';
+    if(t.shape === 'oval') {
+      ctx.beginPath(); ctx.ellipse(0,0, r.w/2, r.h/2, 0, 0, Math.PI*2); ctx.fill();
+    } else {
+      ctx.fillRect(-r.w/2, -r.h/2, r.w, r.h);
+    }
+
+    // border
+    ctx.strokeStyle = (r === selected) ? '#ff0' : 'rgba(255,255,255,0.08)';
+    ctx.lineWidth = (r === selected) ? 3 : 1;
+    if(t.shape === 'oval') { ctx.beginPath(); ctx.ellipse(0,0, r.w/2, r.h/2, 0, 0, Math.PI*2); ctx.stroke(); }
+    else ctx.strokeRect(-r.w/2, -r.h/2, r.w, r.h);
+
+    // label
+    ctx.fillStyle = '#000'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = '14px sans-serif';
+    ctx.fillText(r.type, 0, 0);
+
+    // draw handles if selected
+    if(r === selected){
+      // corner handles
+      const hs = [
+        {x:-r.w/2,y:-r.h/2},
+        {x: r.w/2,y:-r.h/2},
+        {x:-r.w/2,y: r.h/2},
+        {x: r.w/2,y: r.h/2}
+      ];
+      ctx.fillStyle = '#ff0';
+      hs.forEach(hp => ctx.fillRect(hp.x - 5, hp.y - 5, 10, 10));
+
+      // rotation handle (small circle above top center)
+      ctx.beginPath();
+      ctx.fillStyle = '#0ff';
+      ctx.arc(0, -r.h/2 - ROT_HANDLE_DIST, 6, 0, Math.PI*2);
+      ctx.fill();
+
+      // draw small connector line to rotation handle
+      ctx.beginPath();
+      ctx.moveTo(0, -r.h/2);
+      ctx.lineTo(0, -r.h/2 - ROT_HANDLE_DIST + 4);
+      ctx.strokeStyle = 'rgba(255,255,255,0.15)'; ctx.lineWidth = 1; ctx.stroke();
+    }
+
+    ctx.restore();
+  });
+
+  // draw hallway preview if present (green if snapped, red if free)
+  if(hallwayPreview){
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(hallwayPreview.x1, hallwayPreview.y1);
+    ctx.lineTo(hallwayPreview.x2, hallwayPreview.y2);
+    ctx.strokeStyle = hallwayPreview.snapped ? 'rgba(0,255,0,0.9)' : 'rgba(255,0,0,0.9)';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([6,4]);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // draw particles and weather overlay
+  drawParticles();
+  drawWeather();
+}
+
+/* ===========================
+   Simulation, UI actions
+   =========================== */
+function runCheck(){
+  const crew = parseInt(document.getElementById('crewSize').value);
+  const duration = parseInt(document.getElementById('missionDuration').value);
+  const o2 = parseInt(document.getElementById('o2').value);
+  const waste = parseInt(document.getElementById('waste').value);
+
+  const totalArea = rooms.reduce((a,b)=>a + (b.w*b.h), 0);
+  const requiredArea = crew * (duration/63) * 1000;
+
+  let report = `<b>Total Area:</b> ${totalArea.toFixed(1)} m²<br>`;
+  report += `<b>Required Area:</b> ${requiredArea.toFixed(1)} m²<br>`;
+  report += totalArea < requiredArea ? "⚠️ Habitat too small<br>" : "✅ Size adequate<br>";
+  report += `<b></b>`
+
+  // connectivity via hallways
+  function roomAt(x,y){ return rooms.find(r => x>=r.x && x<=r.x+r.w && y>=r.y && y<=r.y+r.h); }
+  const connected = new Set();
+  hallways.forEach(h=>{
+    const a = roomAt(h.x1,h.y1), b = roomAt(h.x2,h.y2);
+    if(a && b){ connected.add(a); connected.add(b); }
+  });
+  rooms.forEach(r => { if(!connected.has(r)) report += `⚠️ ${r.type} is isolated (no hallway)<br>`; });
+
+rooms.forEach(r => {
+  // Base stress proportional to size (bigger = more strain)
+  let baseStress = r.w * r.h * 0.0025;
+
+  // Being inside a hull gives major protection
+  const inHull = hulls.some(h => r.x > h.x && r.x + r.w < h.x + h.w && r.y > h.y && r.y + r.h < h.y + h.h);
+  if (inHull) baseStress *= 0.5;
+
+  // Weather/environmental hazards
+  switch (weather) {
+    case 'radiation':
+      baseStress *= inHull ? 1.1 : 1.5; // hull shields some
+      break;
+    case 'meteor':
+      baseStress *= inHull ? 1.4 : 2.0; // hull helps but not perfect
+      break;
+    case 'vacuum':
+      baseStress *= inHull ? 1.3 : 2.5; // decompression danger
+      break;
+    case 'heat':
+      baseStress *= inHull ? 1.2 : 1.8; // solar/thermal load
+      break;
+  }
+
+  if (o2 < 60) {
+    const deficiency = (60 - o2) / 60; // % below safe
+    baseStress *= 1 + deficiency * 0.5; // up to ×1.5
+  }
+  if (waste > 60) {
+    const overload = (waste - 60) / 40; // % above safe
+    baseStress *= 1 + overload * 0.5;   // up to ×1.5
+  }
+
+  // Temperature deviation (ideal ~22°C)
+  const temp = parseInt(document.getElementById('temp').value);
+  const deviation = Math.abs(temp - 22);
+  if (deviation > 5) baseStress *= 1 + deviation * 0.05; // every °C over adds 5%
+
+  // Room type modifiers (optional flavor)
+  if (r.type === 'Greenhouse') baseStress *= 1.1; // more sensitive
+  if (r.type === 'Gravity Zone') baseStress *= 1.2; // complex mechanics
+
+  // Threshold
+  if (baseStress > 1000) {
+    r.status = 'damaged';
+    report += `❌ ${r.type} compromised<br>`;
+  } else {
+    r.status = 'ok';
+  }
+});
+
+  draw();
+  document.getElementById('statusBox').innerHTML = report;
+}
+
+function toggleLights(){ rooms.forEach(r=>r.lighting = !r.lighting); draw(); }
+function deleteSelected(){ if(!selected) return; rooms = rooms.filter(r=>r!==selected); selected=null; pushHistory(); draw(); updateResourceUI()}
+
+/* ===========================
+   Undo / Redo / Save / Load
+   =========================== */
+function pushHistory(){ try{ history.push(JSON.stringify({rooms,hulls,windows,hallways})); if(history.length>80) history.shift(); redoStack=[]; } catch(e){ console.warn(e); } }
+function undo(){ if(history.length<2) return; redoStack.push(history.pop()); loadState(history[history.length-1]); }
+function redo(){ if(!redoStack.length) return; const s = redoStack.pop(); history.push(s); loadState(s); }
+function loadState(s){ const st = JSON.parse(s); rooms = st.rooms || []; hulls = st.hulls || []; windows = st.windows || []; hallways = st.hallways || []; draw(); }
+function saveLayout(){ const data = JSON.stringify({rooms,hulls,windows,hallways}); const blob = new Blob([data],{type:'application/json'}); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'celestra_layout.json'; a.click(); }
+function loadLayout(){ const i = document.createElement('input'); i.type='file'; i.accept='.json'; i.onchange = e => { const f = e.target.files[0]; const r = new FileReader(); r.onload = ()=> loadState(r.result); r.readAsText(f); }; i.click(); }
+
+/* ===========================
+   Keyboard rotation (and delete)
+   =========================== */
+document.addEventListener('keydown', e => {
+  if(!selected) return;
+  if(e.key === '['){ selected.angle = (selected.angle || 0) - 0.1; draw(); }
+  if(e.key === ']'){ selected.angle = (selected.angle || 0) + 0.1; draw(); }
+  if(e.key === 'Delete' || e.key === 'Backspace'){ deleteSelected(); }
+});
+
+/* ===========================
+   Main Animation Loop
+   =========================== */
+function animate(time) {
+    const deltaTime = time - lastTime;
+    lastTime = time;
+    animationTime += deltaTime;
+
+    // particles & weather animation updates
+    spawnParticles();
+    updateParticles();
+
+    draw();
+    animationFrameId = requestAnimationFrame(animate);
+}
+
+/* ===========================
+   Init: sample content and start
+   =========================== */
+(function init(){
+  rooms.push({ x: snapToGrid(120), y: snapToGrid(80), w: GRID_SIZE*3, h: GRID_SIZE*3, type:'Living', lighting:true, status:'ok', angle:0 });
+  rooms.push({ x: snapToGrid(120 + GRID_SIZE*4), y: snapToGrid(80), w: GRID_SIZE*4, h: GRID_SIZE*3, type:'Lab', lighting:true, status:'ok', angle:0.15 });
+  hulls.push({ x: snapToGrid(60), y: snapToGrid(40), w: GRID_SIZE*10, h: GRID_SIZE*6 });
+  regenerateStars();
+  pushHistory();
+  animate(0);
+})();
+
+</script>
+</body>
+</html>
